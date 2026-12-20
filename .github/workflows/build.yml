@@ -1,0 +1,72 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Print Xcode version
+        run: xcodebuild -version
+
+      - name: Build IPA
+        id: build
+        run: |
+          chmod +x scripts/build-ipa.sh
+          scripts/build-ipa.sh build/ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WXSound-${{ steps.build.outputs.version }}
+          path: ${{ steps.build.outputs.ipa }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # 首发引导：main 分支推送时若 v1.0.0 尚不存在，创建真 tag 并同跑上传 IPA。
+      # gh release create 用 GITHUB_TOKEN 建 tag 不会触发新的 workflow run，无死循环。
+      - name: Bootstrap v1.0.0 release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA: ${{ steps.build.outputs.ipa }}
+          TAG: v1.0.0
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping bootstrap."
+          else
+            gh release create "$TAG" "$IPA" --target "$GITHUB_SHA" \
+              --title "WXSound $TAG" \
+              --notes "微信提示音替换 App（iOS 27.0–27.3b1）。IPA 为 ad-hoc 签名并内嵌 App Group entitlements，请用 SideStore / AltStore / Feather 重签安装。"
+          fi
+
+      - name: Publish release assets
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA: ${{ steps.build.outputs.ipa }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "WXSound $TAG" \
+              --notes "微信提示音替换 App（iOS 27.0–27.3b1）。IPA 为 ad-hoc 签名并内嵌 App Group entitlements，请用 SideStore / AltStore / Feather 重签安装。"
+          fi
+          gh release upload "$TAG" "$IPA" --clobber
